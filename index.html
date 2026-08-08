@@ -1,0 +1,1163 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  getDocs, 
+  addDoc, 
+  updateDoc, 
+  deleteDoc, 
+  onSnapshot 
+} from 'firebase/firestore';
+import { 
+  Sun, 
+  Droplet, 
+  Shovel, 
+  Plus, 
+  User, 
+  LogOut, 
+  Calendar, 
+  Clock, 
+  Leaf, 
+  Trash2, 
+  ChevronRight,
+  Sparkles,
+  Share2,
+  Heart,
+  Grid,
+  Globe,
+  ShieldCheck,
+  AlertTriangle,
+  UserX,
+  ShieldAlert
+} from 'lucide-react';
+
+// Firebase 설정 및 초기화
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'plant-diary-app';
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [currentUserData, setCurrentUserData] = useState(null); // 로그인한 사용자 { username }
+  const [authView, setAuthView] = useState('login'); // 'login' | 'signup'
+  
+  // Tab State: 'home' (내 식물) | 'feed' (커뮤니티 피드)
+  const [activeTab, setActiveTab] = useState('home');
+
+  // Form States for Auth
+  const [usernameInput, setUsernameInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authSuccess, setAuthSuccess] = useState('');
+
+  // Main App States
+  const [plants, setPlants] = useState([]);
+  const [publicFeeds, setPublicFeeds] = useState([]); // 커뮤니티 피드 리스트
+  const [selectedPlant, setSelectedPlant] = useState(null);
+  const [showAddPlantModal, setShowAddPlantModal] = useState(false);
+  const [showAddLogModal, setShowAddLogModal] = useState(false);
+
+  // Sharing Modal State
+  const [sharePlantTarget, setSharePlantTarget] = useState(null);
+  const [shareCaption, setShareCaption] = useState('');
+  const [shareAgreed, setShareAgreed] = useState(false);
+
+  // Account Delete Confirmation Modal State (3-Step Confirmation)
+  // deleteStep: 0 (안함) | 1 (1차 확인) | 2 (2차 경고) | 3 (3차 아이디 입력 검증)
+  const [deleteStep, setDeleteStep] = useState(0);
+  const [deleteConfirmUsername, setDeleteConfirmUsername] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+
+  // Form States for Plant & Log
+  const [newPlantName, setNewPlantName] = useState('');
+  const [newPlantSpecies, setNewPlantSpecies] = useState('');
+  const [newPlantEmoji, setNewPlantEmoji] = useState('🪴');
+
+  const [logWatered, setLogWatered] = useState(true);
+  const [logSunHours, setLogSunHours] = useState(2);
+  const [logSoilChanged, setLogSoilChanged] = useState(false);
+  const [logNotes, setLogNotes] = useState('');
+
+  // 1. Firebase Auth 초기화
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth init error:", err);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 2. 내 식물 목록 구독
+  useEffect(() => {
+    if (!user || !currentUserData) {
+      setPlants([]);
+      return;
+    }
+
+    const plantsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'plants');
+    
+    const unsubscribe = onSnapshot(
+      plantsRef, 
+      (snapshot) => {
+        const plantList = snapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data()
+        }));
+        setPlants(plantList);
+        
+        if (selectedPlant) {
+          const updatedSelected = plantList.find(p => p.id === selectedPlant.id);
+          if (updatedSelected) {
+            setSelectedPlant(updatedSelected);
+          }
+        }
+      },
+      (error) => {
+        console.error("Firestore plants fetch error:", error);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, currentUserData]);
+
+  // 3. 커뮤니티 피드 데이터 구독 (공용 데이터)
+  useEffect(() => {
+    if (!user) return;
+
+    const feedsRef = collection(db, 'artifacts', appId, 'public', 'data', 'community_feeds');
+
+    const unsubscribe = onSnapshot(
+      feedsRef,
+      (snapshot) => {
+        const feedList = snapshot.docs.map(doc => ({
+          feedId: doc.id,
+          ...doc.data()
+        }));
+        feedList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        setPublicFeeds(feedList);
+      },
+      (error) => {
+        console.error("Community feed fetch error:", error);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // 회원가입
+  const handleSignUp = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSuccess('');
+
+    const trimmedName = usernameInput.trim();
+    if (!trimmedName || !passwordInput) {
+      setAuthError('이름과 비밀번호를 모두 입력해주세요.');
+      return;
+    }
+
+    if (!user) return;
+
+    try {
+      const userDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', trimmedName);
+      const userDocSnap = await getDoc(userDocRef);
+
+      if (userDocSnap.exists()) {
+        setAuthError('이미 존재하는 이름입니다. 다른 이름을 사용해주세요.');
+        return;
+      }
+
+      await setDoc(userDocRef, {
+        username: trimmedName,
+        password: passwordInput,
+        uid: user.uid,
+        createdAt: new Date().toISOString()
+      });
+
+      setAuthSuccess('회원가입이 완료되었습니다! 로그인 해주세요.');
+      setAuthView('login');
+      setPasswordInput('');
+    } catch (err) {
+      console.error(err);
+      setAuthError('회원가입 중 오류가 발생했습니다.');
+    }
+  };
+
+  // 로그인
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSuccess('');
+
+    const trimmedName = usernameInput.trim();
+    if (!trimmedName || !passwordInput) {
+      setAuthError('이름과 비밀번호를 입력해주세요.');
+      return;
+    }
+
+    if (!user) return;
+
+    try {
+      const userDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', trimmedName);
+      const userDocSnap = await getDoc(userDocRef);
+
+      if (!userDocSnap.exists()) {
+        setAuthError('존재하지 않는 사용자입니다.');
+        return;
+      }
+
+      const userData = userDocSnap.data();
+      if (userData.password !== passwordInput) {
+        setAuthError('비밀번호가 일치하지 않습니다.');
+        return;
+      }
+
+      setCurrentUserData({ username: userData.username });
+      setUsernameInput('');
+      setPasswordInput('');
+    } catch (err) {
+      console.error(err);
+      setAuthError('로그인 처리 중 오류가 발생했습니다.');
+    }
+  };
+
+  // 로그아웃
+  const handleLogout = () => {
+    setCurrentUserData(null);
+    setSelectedPlant(null);
+  };
+
+  // 계정 삭제 전체 실행 (3단계 검증 통과 후)
+  const handleExecuteAccountDelete = async () => {
+    if (!user || !currentUserData) return;
+
+    if (deleteConfirmUsername.trim() !== currentUserData.username) {
+      setDeleteError('입력하신 사용자 이름이 일치하지 않습니다.');
+      return;
+    }
+
+    try {
+      // 1. 내 식물 데이터 모두 삭제
+      const plantsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'plants');
+      const plantsSnap = await getDocs(plantsRef);
+      const deletePlantPromises = plantsSnap.docs.map(docSnap => deleteDoc(docSnap.ref));
+      await Promise.all(deletePlantPromises);
+
+      // 2. 내 공용 피드 게시글 모두 삭제
+      const feedsRef = collection(db, 'artifacts', appId, 'public', 'data', 'community_feeds');
+      const feedsSnap = await getDocs(feedsRef);
+      const userFeeds = feedsSnap.docs.filter(docSnap => docSnap.data().ownerName === currentUserData.username);
+      const deleteFeedPromises = userFeeds.map(docSnap => deleteDoc(docSnap.ref));
+      await Promise.all(deleteFeedPromises);
+
+      // 3. 사용자 회원 데이터 삭제
+      const userDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', currentUserData.username);
+      await deleteDoc(userDocRef);
+
+      // 4. 초기화 및 자동 로그아웃
+      setDeleteStep(0);
+      setDeleteConfirmUsername('');
+      setCurrentUserData(null);
+      setSelectedPlant(null);
+      alert('계정과 모든 정보가 완전히 삭제되었습니다.');
+    } catch (err) {
+      console.error('계정 삭제 작업 에러:', err);
+      setDeleteError('계정 삭제 중 오류가 발생했습니다.');
+    }
+  };
+
+  // 새 식물 등록
+  const handleAddPlant = async (e) => {
+    e.preventDefault();
+    if (!newPlantName.trim() || !user || !currentUserData) return;
+
+    try {
+      const plantsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'plants');
+      await addDoc(plantsRef, {
+        name: newPlantName.trim(),
+        species: newPlantSpecies.trim() || '식물',
+        emoji: newPlantEmoji || '🪴',
+        createdAt: new Date().toISOString(),
+        logs: [],
+        isShared: false
+      });
+
+      setNewPlantName('');
+      setNewPlantSpecies('');
+      setNewPlantEmoji('🪴');
+      setShowAddPlantModal(false);
+    } catch (err) {
+      console.error("식물 등록 에러:", err);
+    }
+  };
+
+  // 식물 삭제
+  const handleDeletePlant = async (plantId, e) => {
+    e.stopPropagation();
+    if (!window.confirm("이 식물을 목록에서 삭제하시겠습니까?")) return;
+
+    try {
+      const plantDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'plants', plantId);
+      await deleteDoc(plantDocRef);
+      if (selectedPlant?.id === plantId) {
+        setSelectedPlant(null);
+      }
+    } catch (err) {
+      console.error("식물 삭제 에러:", err);
+    }
+  };
+
+  // 관찰/관리 기록 추가
+  const handleAddLog = async (e) => {
+    e.preventDefault();
+    if (!selectedPlant || !user) return;
+
+    const newLog = {
+      id: Date.now().toString(),
+      date: new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+      timestamp: new Date().toISOString(),
+      watered: logWatered,
+      sunHours: Number(logSunHours),
+      soilChanged: logSoilChanged,
+      notes: logNotes.trim()
+    };
+
+    const updatedLogs = [newLog, ...(selectedPlant.logs || [])];
+
+    try {
+      const plantDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'plants', selectedPlant.id);
+      await updateDoc(plantDocRef, {
+        logs: updatedLogs
+      });
+
+      setLogWatered(true);
+      setLogSunHours(2);
+      setLogSoilChanged(false);
+      setLogNotes('');
+      setShowAddLogModal(false);
+    } catch (err) {
+      console.error("기록 추가 에러:", err);
+    }
+  };
+
+  // 식물 피드 공유 모달 열기
+  const openShareModal = (plant, e) => {
+    if (e) e.stopPropagation();
+    setSharePlantTarget(plant);
+    setShareCaption('');
+    setShareAgreed(false);
+  };
+
+  // 피드 공유 확정 처리
+  const handleConfirmShare = async (e) => {
+    e.preventDefault();
+    if (!sharePlantTarget || !user || !currentUserData || !shareAgreed) return;
+
+    const latestCare = sharePlantTarget.logs?.[0] || null;
+
+    try {
+      const feedsRef = collection(db, 'artifacts', appId, 'public', 'data', 'community_feeds');
+      const feedDocRef = doc(feedsRef, `${user.uid}_${sharePlantTarget.id}`);
+
+      await setDoc(feedDocRef, {
+        plantId: sharePlantTarget.id,
+        ownerName: currentUserData.username,
+        ownerUid: user.uid,
+        plantName: sharePlantTarget.name,
+        species: sharePlantTarget.species,
+        emoji: sharePlantTarget.emoji,
+        caption: shareCaption.trim() || '내 식물을 소개합니다!',
+        latestCare: latestCare,
+        likes: [],
+        createdAt: new Date().toISOString()
+      });
+
+      const plantDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'plants', sharePlantTarget.id);
+      await updateDoc(plantDocRef, {
+        isShared: true
+      });
+
+      setSharePlantTarget(null);
+      setActiveTab('feed');
+    } catch (err) {
+      console.error("공유 등록 에러:", err);
+    }
+  };
+
+  // 공유 취소 (피드에서 내리기)
+  const handleUnsharePlant = async (plantId, e) => {
+    if (e) e.stopPropagation();
+    if (!window.confirm("피드 공유를 취소하시겠습니까?")) return;
+
+    try {
+      const feedDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'community_feeds', `${user.uid}_${plantId}`);
+      await deleteDoc(feedDocRef);
+
+      const plantDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'plants', plantId);
+      await updateDoc(plantDocRef, {
+        isShared: false
+      });
+    } catch (err) {
+      console.error("공유 취소 에러:", err);
+    }
+  };
+
+  // 피드 좋아요 토글
+  const handleToggleLike = async (feedItem) => {
+    if (!user || !currentUserData) return;
+
+    const currentLikes = feedItem.likes || [];
+    const hasLiked = currentLikes.includes(currentUserData.username);
+
+    const updatedLikes = hasLiked
+      ? currentLikes.filter(name => name !== currentUserData.username)
+      : [...currentLikes, currentUserData.username];
+
+    try {
+      const feedDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'community_feeds', feedItem.feedId);
+      await updateDoc(feedDocRef, {
+        likes: updatedLikes
+      });
+    } catch (err) {
+      console.error("좋아요 처리 에러:", err);
+    }
+  };
+
+  const getLatestCare = (logs = []) => {
+    if (logs.length === 0) return null;
+    return logs[0];
+  };
+
+  const emojis = ['🪴', '🌵', '🌿', '🌱', '🪻', '🌸', '🌻', '🌴', '🍀', '🌲'];
+
+  // 로그인 안된 상태 (로그인/회원가입)
+  if (!currentUserData) {
+    return (
+      <div className="min-h-screen bg-emerald-50 flex items-center justify-center p-4 font-sans text-emerald-900">
+        <div className="bg-white p-8 rounded-3xl shadow-xl w-full max-w-md border border-emerald-100">
+          <div className="text-center mb-8">
+            <div className="inline-flex p-3 bg-emerald-100 text-emerald-600 rounded-2xl mb-3">
+              <Leaf size={36} />
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-emerald-900">식물 다이어리</h1>
+            <p className="text-sm text-emerald-600 mt-1">나만의 식물 다이어리 & 커뮤니티</p>
+          </div>
+
+          <div className="flex bg-emerald-50 p-1 rounded-xl mb-6">
+            <button
+              onClick={() => { setAuthView('login'); setAuthError(''); setAuthSuccess(''); }}
+              className={`flex-1 py-2 text-sm font-semibold rounded-lg transition-all ${
+                authView === 'login' ? 'bg-white text-emerald-800 shadow-sm' : 'text-emerald-600 hover:text-emerald-800'
+              }`}
+            >
+              로그인
+            </button>
+            <button
+              onClick={() => { setAuthView('signup'); setAuthError(''); setAuthSuccess(''); }}
+              className={`flex-1 py-2 text-sm font-semibold rounded-lg transition-all ${
+                authView === 'signup' ? 'bg-white text-emerald-800 shadow-sm' : 'text-emerald-600 hover:text-emerald-800'
+              }`}
+            >
+              회원가입
+            </button>
+          </div>
+
+          {authError && (
+            <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-600 text-sm rounded-xl text-center">
+              {authError}
+            </div>
+          )}
+
+          {authSuccess && (
+            <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-600 text-sm rounded-xl text-center">
+              {authSuccess}
+            </div>
+          )}
+
+          <form onSubmit={authView === 'login' ? handleLogin : handleSignUp} className="space-y-4">
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">사용자 이름 (아이디)</label>
+              <input
+                type="text"
+                value={usernameInput}
+                onChange={(e) => setUsernameInput(e.target.value)}
+                placeholder="이름을 입력하세요"
+                className="w-full px-4 py-3 rounded-xl border border-emerald-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-emerald-50/30 text-emerald-900"
+                required
+              />
+              {authView === 'signup' && (
+                <p className="text-xs text-emerald-500 mt-1">* 다른 사용자와 동일한 이름은 사용할 수 없습니다.</p>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">비밀번호</label>
+              <input
+                type="password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="비밀번호를 입력하세요"
+                className="w-full px-4 py-3 rounded-xl border border-emerald-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-emerald-50/30 text-emerald-900"
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl shadow-md transition-colors duration-200 mt-2"
+            >
+              {authView === 'login' ? '로그인하기' : '회원가입하기'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-emerald-50/40 text-emerald-950 font-sans pb-16">
+      {/* 상단 네비게이션 헤더 */}
+      <header className="bg-white border-b border-emerald-100 sticky top-0 z-20 shadow-sm">
+        <div className="max-w-4xl mx-auto px-4 h-16 flex items-center justify-between">
+          <div className="flex items-center space-x-2">
+            <div className="p-2 bg-emerald-100 text-emerald-600 rounded-xl">
+              <Leaf size={22} />
+            </div>
+            <span className="font-bold text-lg text-emerald-900">식물 다이어리</span>
+          </div>
+
+          {/* 중앙 탭 메뉴 */}
+          <div className="flex bg-emerald-50 p-1 rounded-2xl border border-emerald-100">
+            <button
+              onClick={() => setActiveTab('home')}
+              className={`flex items-center space-x-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                activeTab === 'home' ? 'bg-white text-emerald-800 shadow-sm' : 'text-emerald-600 hover:text-emerald-900'
+              }`}
+            >
+              <Grid size={15} />
+              <span>내 식물 홈</span>
+            </button>
+            <button
+              onClick={() => setActiveTab('feed')}
+              className={`flex items-center space-x-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                activeTab === 'feed' ? 'bg-white text-emerald-800 shadow-sm' : 'text-emerald-600 hover:text-emerald-900'
+              }`}
+            >
+              <Globe size={15} />
+              <span>커뮤니티 피드</span>
+            </button>
+          </div>
+
+          <div className="flex items-center space-x-2">
+            <div className="hidden sm:flex items-center space-x-1 text-xs text-emerald-800 bg-emerald-50 px-3 py-1.5 rounded-full border border-emerald-100">
+              <User size={14} className="text-emerald-600" />
+              <span className="font-medium">{currentUserData.username}님</span>
+            </div>
+            <button
+              onClick={handleLogout}
+              className="text-emerald-500 hover:text-emerald-700 p-2 rounded-lg hover:bg-emerald-50 transition-colors"
+              title="로그아웃"
+            >
+              <LogOut size={18} />
+            </button>
+            {/* 계정 삭제 시작 버튼 (3단계 삭제) */}
+            <button
+              onClick={() => {
+                setDeleteStep(1);
+                setDeleteConfirmUsername('');
+                setDeleteError('');
+              }}
+              className="text-red-400 hover:text-red-600 p-2 rounded-lg hover:bg-red-50 transition-colors"
+              title="계정 삭제"
+            >
+              <UserX size={18} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* 탭 1: 내 식물 홈 */}
+      {activeTab === 'home' && (
+        <main className="max-w-4xl mx-auto px-4 pt-8">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
+            <div>
+              <h2 className="text-2xl font-bold text-emerald-900">내 반려식물 다이어리</h2>
+              <p className="text-sm text-emerald-600 mt-1">식물의 상태를 관찰하고 관리 기록을 남겨보세요.</p>
+            </div>
+            <button
+              onClick={() => setShowAddPlantModal(true)}
+              className="flex items-center justify-center space-x-2 bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-3 rounded-2xl shadow-md transition-all font-medium text-sm"
+            >
+              <Plus size={18} />
+              <span>새 식물 등록하기</span>
+            </button>
+          </div>
+
+          {plants.length === 0 ? (
+            <div className="bg-white border border-emerald-100 rounded-3xl p-12 text-center shadow-sm">
+              <div className="inline-flex p-4 bg-emerald-50 text-emerald-400 rounded-full mb-4">
+                <Sparkles size={40} />
+              </div>
+              <h3 className="text-lg font-bold text-emerald-900 mb-1">등록된 식물이 없습니다.</h3>
+              <p className="text-emerald-600 text-sm mb-6">첫 번째 식물을 등록하고 관리를 시작해보세요!</p>
+              <button
+                onClick={() => setShowAddPlantModal(true)}
+                className="inline-flex items-center space-x-2 bg-emerald-100 text-emerald-700 hover:bg-emerald-200 px-4 py-2.5 rounded-xl font-medium text-sm transition-colors"
+              >
+                <Plus size={16} />
+                <span>식물 추가하기</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {plants.map((plant) => {
+                const latestCare = getLatestCare(plant.logs);
+                return (
+                  <div
+                    key={plant.id}
+                    onClick={() => setSelectedPlant(plant)}
+                    className="bg-white rounded-3xl p-6 border border-emerald-100 shadow-sm hover:shadow-md transition-all cursor-pointer flex flex-col justify-between group relative overflow-hidden"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between mb-4">
+                        <div className="flex items-center space-x-3">
+                          <span className="text-4xl p-3 bg-emerald-50 rounded-2xl group-hover:scale-110 transition-transform">
+                            {plant.emoji}
+                          </span>
+                          <div>
+                            <div className="flex items-center space-x-2">
+                              <h3 className="font-bold text-lg text-emerald-900 group-hover:text-emerald-600 transition-colors">
+                                {plant.name}
+                              </h3>
+                              {plant.isShared && (
+                                <span className="bg-emerald-100 text-emerald-700 text-[10px] px-2 py-0.5 rounded-full font-bold">
+                                  피드 공유중
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-xs text-emerald-500 font-medium">{plant.species}</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center space-x-1">
+                          {plant.isShared ? (
+                            <button
+                              onClick={(e) => handleUnsharePlant(plant.id, e)}
+                              className="text-emerald-600 bg-emerald-50 hover:bg-emerald-100 p-2 transition-colors rounded-xl text-xs font-semibold"
+                              title="피드 공유 취소"
+                            >
+                              공유 취소
+                            </button>
+                          ) : (
+                            <button
+                              onClick={(e) => openShareModal(plant, e)}
+                              className="text-emerald-600 bg-emerald-50 hover:bg-emerald-100 p-2 transition-colors rounded-xl flex items-center space-x-1 text-xs font-semibold"
+                              title="피드에 공유하기"
+                            >
+                              <Share2 size={14} />
+                              <span>공유</span>
+                            </button>
+                          )}
+                          <button
+                            onClick={(e) => handleDeletePlant(plant.id, e)}
+                            className="text-emerald-300 hover:text-red-500 p-2 transition-colors rounded-xl hover:bg-red-50"
+                            title="식물 삭제"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="bg-emerald-50/50 rounded-2xl p-4 space-y-2 border border-emerald-100/50">
+                        <div className="text-xs font-semibold text-emerald-800 mb-1 flex items-center space-x-1">
+                          <Clock size={12} />
+                          <span>최근 관리 현황</span>
+                        </div>
+                        {latestCare ? (
+                          <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                            <div className="bg-white p-2 rounded-xl border border-emerald-100">
+                              <Droplet size={14} className={`mx-auto mb-1 ${latestCare.watered ? 'text-blue-500' : 'text-emerald-300'}`} />
+                              <span className="text-emerald-700 block text-[11px]">물주기</span>
+                              <span className="font-bold text-emerald-900">{latestCare.watered ? '완료' : '안함'}</span>
+                            </div>
+                            <div className="bg-white p-2 rounded-xl border border-emerald-100">
+                              <Sun size={14} className="mx-auto mb-1 text-amber-500" />
+                              <span className="text-emerald-700 block text-[11px]">햇빛</span>
+                              <span className="font-bold text-emerald-900">{latestCare.sunHours}시간</span>
+                            </div>
+                            <div className="bg-white p-2 rounded-xl border border-emerald-100">
+                              <Shovel size={14} className={`mx-auto mb-1 ${latestCare.soilChanged ? 'text-amber-700' : 'text-emerald-300'}`} />
+                              <span className="text-emerald-700 block text-[11px]">흙 교체</span>
+                              <span className="font-bold text-emerald-900">{latestCare.soilChanged ? '완료' : '안함'}</span>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-emerald-500 text-center py-2">아직 기록된 관리가 없습니다.</p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-4 flex items-center justify-between text-xs text-emerald-600 font-medium pt-2 border-t border-emerald-50">
+                      <span>기록 총 {plant.logs?.length || 0}건</span>
+                      <span className="flex items-center text-emerald-600 group-hover:translate-x-1 transition-transform">
+                        상세보기/기록하기 <ChevronRight size={14} className="ml-1" />
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* 탭 2: 인스타그램 스타일 커뮤니티 피드 */}
+      {activeTab === 'feed' && (
+        <main className="max-w-xl mx-auto px-4 pt-8">
+          <div className="mb-6 text-center">
+            <h2 className="text-2xl font-bold text-emerald-900">식물 커뮤니티 피드</h2>
+            <p className="text-sm text-emerald-600 mt-1">다른 집사들의 자랑스러운 반려식물들을 둘러보세요.</p>
+          </div>
+
+          {publicFeeds.length === 0 ? (
+            <div className="bg-white rounded-3xl p-12 text-center border border-emerald-100 shadow-sm">
+              <Globe size={40} className="mx-auto text-emerald-300 mb-3" />
+              <h3 className="text-base font-bold text-emerald-900">아직 피드에 게시된 식물이 없습니다.</h3>
+              <p className="text-xs text-emerald-600 mt-1">내 식물을 가장 먼저 다른 사용자들에게 공유해 보세요!</p>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {publicFeeds.map((feed) => {
+                const hasLiked = feed.likes?.includes(currentUserData.username);
+                return (
+                  <div key={feed.feedId} className="bg-white rounded-3xl border border-emerald-100 shadow-sm overflow-hidden">
+                    <div className="p-4 flex items-center justify-between border-b border-emerald-50">
+                      <div className="flex items-center space-x-3">
+                        <div className="w-9 h-9 bg-emerald-100 rounded-full flex items-center justify-center font-bold text-emerald-700 text-sm">
+                          {feed.ownerName.substring(0, 1)}
+                        </div>
+                        <div>
+                          <span className="font-bold text-sm text-emerald-900 block">{feed.ownerName}</span>
+                          <span className="text-[11px] text-emerald-500">
+                            {new Date(feed.createdAt).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' })} 공유됨
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="bg-gradient-to-b from-emerald-50 to-emerald-100/40 p-12 text-center flex flex-col items-center justify-center border-b border-emerald-50">
+                      <span className="text-7xl mb-3 hover:scale-110 transition-transform duration-300">
+                        {feed.emoji}
+                      </span>
+                      <h3 className="text-xl font-bold text-emerald-950">{feed.plantName}</h3>
+                      <span className="text-xs text-emerald-600 mt-0.5">{feed.species}</span>
+                    </div>
+
+                    <div className="p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <button
+                          onClick={() => handleToggleLike(feed)}
+                          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-full text-xs font-bold transition-all ${
+                            hasLiked ? 'bg-rose-50 text-rose-600' : 'bg-gray-50 text-gray-600 hover:bg-gray-100'
+                          }`}
+                        >
+                          <Heart size={16} fill={hasLiked ? "#e11d48" : "none"} />
+                          <span>좋아요 {feed.likes?.length || 0}개</span>
+                        </button>
+                      </div>
+
+                      <p className="text-sm text-emerald-900">
+                        <span className="font-bold mr-2 text-emerald-950">{feed.ownerName}</span>
+                        {feed.caption}
+                      </p>
+
+                      {feed.latestCare && (
+                        <div className="bg-emerald-50/60 p-3 rounded-2xl text-xs space-y-1 mt-2 border border-emerald-100/50">
+                          <span className="font-semibold text-emerald-700 block text-[11px]">🌱 최근 관리 기록</span>
+                          <div className="flex space-x-4 text-emerald-900 font-medium text-[11px]">
+                            <span>💧 물주기: {feed.latestCare.watered ? '완료' : '미실시'}</span>
+                            <span>☀️ 햇빛: {feed.latestCare.sunHours}시간</span>
+                            <span>🪵 흙 교체: {feed.latestCare.soilChanged ? '완료' : '미실시'}</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* 모달: 계정 삭제 3단계 연속 확인 모달 */}
+      {deleteStep > 0 && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-red-100">
+            {/* Step 1: 1차 의사 확인 */}
+            {deleteStep === 1 && (
+              <div className="space-y-4 text-center">
+                <div className="w-16 h-16 bg-red-100 text-red-600 rounded-full flex items-center justify-center mx-auto mb-2">
+                  <AlertTriangle size={32} />
+                </div>
+                <h3 className="text-xl font-bold text-gray-900">[1차 확인] 계정을 삭제하시겠습니까?</h3>
+                <p className="text-sm text-gray-600 leading-relaxed">
+                  계정을 삭제하면 등록된 모든 반려식물 데이터와 기록, 그리고 공유했던 피드 글이 완전히 삭제됩니다.
+                </p>
+                <div className="flex space-x-3 pt-4">
+                  <button
+                    onClick={() => setDeleteStep(0)}
+                    className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold rounded-xl text-sm"
+                  >
+                    취소하기
+                  </button>
+                  <button
+                    onClick={() => setDeleteStep(2)}
+                    className="flex-1 py-3 bg-red-500 hover:bg-red-600 text-white font-semibold rounded-xl text-sm shadow-md"
+                  >
+                    다음 단계 (1/3)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Step 2: 2차 경고 확인 */}
+            {deleteStep === 2 && (
+              <div className="space-y-4 text-center">
+                <div className="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto mb-2">
+                  <ShieldAlert size={32} />
+                </div>
+                <h3 className="text-xl font-bold text-red-600">[2차 경고] 정말로 삭제하시겠습니까?</h3>
+                <p className="text-sm text-gray-600 leading-relaxed">
+                  삭제된 계정 정보 및 기록은 **절대 복구할 수 없습니다.** 진행하시려면 아래 삭제 버튼을 눌러주세요.
+                </p>
+                <div className="flex space-x-3 pt-4">
+                  <button
+                    onClick={() => setDeleteStep(0)}
+                    className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold rounded-xl text-sm"
+                  >
+                    마음이 바뀌었어요
+                  </button>
+                  <button
+                    onClick={() => setDeleteStep(3)}
+                    className="flex-1 py-3 bg-red-600 hover:bg-red-700 text-white font-semibold rounded-xl text-sm shadow-md"
+                  >
+                    삭제 동의 (2/3)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Step 3: 3차 최종 본인 확인 입력 (아이디 확인) */}
+            {deleteStep === 3 && (
+              <div className="space-y-4">
+                <div className="text-center">
+                  <div className="w-16 h-16 bg-red-600 text-white rounded-full flex items-center justify-center mx-auto mb-2 shadow-lg">
+                    <UserX size={32} />
+                  </div>
+                  <h3 className="text-xl font-bold text-gray-900">[3차 최종 확인] 사용자 이름 입력</h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    실수 삭제 방지를 위해 본인의 사용자 이름 <b>[{currentUserData.username}]</b>을 아래에 똑같이 입력해주세요.
+                  </p>
+                </div>
+
+                {deleteError && (
+                  <p className="text-xs text-red-600 bg-red-50 p-2.5 rounded-xl border border-red-200 text-center">
+                    {deleteError}
+                  </p>
+                )}
+
+                <div>
+                  <input
+                    type="text"
+                    value={deleteConfirmUsername}
+                    onChange={(e) => {
+                      setDeleteConfirmUsername(e.target.value);
+                      setDeleteError('');
+                    }}
+                    placeholder={`'${currentUserData.username}' 입력`}
+                    className="w-full px-4 py-3 rounded-xl border border-red-200 focus:outline-none focus:ring-2 focus:ring-red-500 text-center font-bold text-sm"
+                  />
+                </div>
+
+                <div className="flex space-x-3 pt-2">
+                  <button
+                    onClick={() => setDeleteStep(0)}
+                    className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold rounded-xl text-sm"
+                  >
+                    취소
+                  </button>
+                  <button
+                    onClick={handleExecuteAccountDelete}
+                    disabled={deleteConfirmUsername.trim() !== currentUserData.username}
+                    className={`flex-1 py-3 text-white font-semibold rounded-xl text-sm shadow-md transition-colors ${
+                      deleteConfirmUsername.trim() === currentUserData.username
+                        ? 'bg-red-600 hover:bg-red-700'
+                        : 'bg-red-300 cursor-not-allowed'
+                    }`}
+                  >
+                    영구 삭제 확정 (3/3)
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 모달: 새 식물 등록 */}
+      {showAddPlantModal && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-emerald-100">
+            <h3 className="text-xl font-bold text-emerald-900 mb-4">새 반려식물 등록</h3>
+            <form onSubmit={handleAddPlant} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-emerald-700 mb-1">식물 이모지</label>
+                <div className="flex gap-2 overflow-x-auto py-2">
+                  {emojis.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => setNewPlantEmoji(emoji)}
+                      className={`text-2xl p-2 rounded-xl transition-all ${
+                        newPlantEmoji === emoji ? 'bg-emerald-100 ring-2 ring-emerald-500 scale-110' : 'bg-emerald-50/50 hover:bg-emerald-100'
+                      }`}
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-emerald-700 mb-1">식물 이름 / 애칭</label>
+                <input
+                  type="text"
+                  value={newPlantName}
+                  onChange={(e) => setNewPlantName(e.target.value)}
+                  placeholder="예: 초록이, 몬스테라"
+                  className="w-full px-4 py-3 rounded-xl border border-emerald-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-emerald-700 mb-1">식물 종 (선택)</label>
+                <input
+                  type="text"
+                  value={newPlantSpecies}
+                  onChange={(e) => setNewPlantSpecies(e.target.value)}
+                  placeholder="예: 몬스테라 델리시오사"
+                  className="w-full px-4 py-3 rounded-xl border border-emerald-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm"
+                />
+              </div>
+
+              <div className="flex space-x-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddPlantModal(false)}
+                  className="flex-1 py-3 text-emerald-600 bg-emerald-50 hover:bg-emerald-100 font-semibold rounded-xl text-sm transition-colors"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-sm transition-colors shadow-md"
+                >
+                  등록하기
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 모달: 관리 기록 추가 */}
+      {showAddLogModal && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-emerald-100">
+            <h3 className="text-xl font-bold text-emerald-900 mb-4">
+              [{selectedPlant?.name}] 관리 기록 추가
+            </h3>
+            <form onSubmit={handleAddLog} className="space-y-5">
+              <div className="flex items-center justify-between p-3 bg-emerald-50/50 rounded-2xl border border-emerald-100">
+                <div className="flex items-center space-x-2">
+                  <Droplet className="text-blue-500" size={20} />
+                  <span className="text-sm font-semibold text-emerald-900">물 주기</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLogWatered(!logWatered)}
+                  className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                    logWatered ? 'bg-blue-500 text-white' : 'bg-gray-200 text-gray-600'
+                  }`}
+                >
+                  {logWatered ? '완료' : '안함'}
+                </button>
+              </div>
+
+              <div className="p-3 bg-emerald-50/50 rounded-2xl border border-emerald-100 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2">
+                    <Sun className="text-amber-500" size={20} />
+                    <span className="text-sm font-semibold text-emerald-900">햇빛 쬔 시간</span>
+                  </div>
+                  <span className="text-sm font-bold text-amber-600">{logSunHours}시간</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="12"
+                  value={logSunHours}
+                  onChange={(e) => setLogSunHours(e.target.value)}
+                  className="w-full accent-emerald-600"
+                />
+              </div>
+
+              <div className="flex items-center justify-between p-3 bg-emerald-50/50 rounded-2xl border border-emerald-100">
+                <div className="flex items-center space-x-2">
+                  <Shovel className="text-amber-700" size={20} />
+                  <span className="text-sm font-semibold text-emerald-900">흙 교체 (분갈이)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLogSoilChanged(!logSoilChanged)}
+                  className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                    logSoilChanged ? 'bg-amber-700 text-white' : 'bg-gray-200 text-gray-600'
+                  }`}
+                >
+                  {logSoilChanged ? '완료' : '안함'}
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-emerald-700 mb-1">관찰 메모 (선택)</label>
+                <textarea
+                  value={logNotes}
+                  onChange={(e) => setLogNotes(e.target.value)}
+                  placeholder="새 잎이 돋아났어요!, 잎 색이 약간 노랗게 변했어요 등"
+                  className="w-full px-4 py-3 rounded-xl border border-emerald-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm h-20 resize-none"
+                />
+              </div>
+
+              <div className="flex space-x-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddLogModal(false)}
+                  className="flex-1 py-3 text-emerald-600 bg-emerald-50 hover:bg-emerald-100 font-semibold rounded-xl text-sm transition-colors"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-sm transition-colors shadow-md"
+                >
+                  기록 저장하기
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 모달: 피드 공유 모달 */}
+      {sharePlantTarget && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-emerald-100">
+            <div className="flex items-center space-x-2 mb-4 text-emerald-700">
+              <Share2 size={22} />
+              <h3 className="text-lg font-bold text-emerald-900">피드에 공유하기 절차</h3>
+            </div>
+
+            <div className="bg-emerald-50/50 p-4 rounded-2xl border border-emerald-100 mb-4 flex items-center space-x-4">
+              <span className="text-4xl bg-white p-2 rounded-2xl">{sharePlantTarget.emoji}</span>
+              <div>
+                <h4 className="font-bold text-emerald-900 text-base">{sharePlantTarget.name}</h4>
+                <p className="text-xs text-emerald-600">{sharePlantTarget.species}</p>
+                <p className="text-[11px] text-emerald-500 mt-1">
+                  작성자: <span className="font-semibold">{currentUserData.username}</span>
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleConfirmShare} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-emerald-700 mb-1">
+                  식물 소개 및 자랑글 작성
+                </label>
+                <textarea
+                  value={shareCaption}
+                  onChange={(e) => setShareCaption(e.target.value)}
+                  placeholder="예: 우리 집 초록이가 새로 싹을 피웠어요! 다들 구경하세요 🌿"
+                  className="w-full px-4 py-3 rounded-xl border border-emerald-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm h-24 resize-none"
+                  required
+                />
+              </div>
+
+              <div className="p-3 bg-amber-50 rounded-2xl border border-amber-100 text-xs text-amber-900 space-y-2">
+                <div className="flex items-center space-x-1.5 font-bold text-amber-800">
+                  <ShieldCheck size={16} />
+                  <span>공유 확인 사항</span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-amber-700">
+                  공유된 식물 정보와 최근 관리 기록은 커뮤니티의 모든 사용자에게 공개됩니다.
+                </p>
+                <label className="flex items-center space-x-2 mt-2 cursor-pointer font-semibold text-emerald-900">
+                  <input
+                    type="checkbox"
+                    checked={shareAgreed}
+                    onChange={(e) => setShareAgreed(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded"
+                  />
+                  <span>위 내용을 확인했으며 공개에 동의합니다.</span>
+                </label>
+              </div>
+
+              <div className="flex space-x-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setSharePlantTarget(null)}
+                  className="flex-1 py-3 text-emerald-600 bg-emerald-50 hover:bg-emerald-100 font-semibold rounded-xl text-sm"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  disabled={!shareAgreed}
+                  className={`flex-1 py-3 text-white font-semibold rounded-xl text-sm shadow-md transition-colors ${
+                    shareAgreed ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-emerald-300 cursor-not-allowed'
+                  }`}
+                >
+                  공유 확정하기
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
